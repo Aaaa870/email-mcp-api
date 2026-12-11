@@ -1,13 +1,7 @@
 const { ImapFlow } = require('imapflow'); 
 const { simpleParser } = require('mailparser'); 
 
-module.exports = async (req, res) => { 
-    res.setHeader('Access-Control-Allow-Origin', '*'); 
-    res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS'); 
-    if (req.method === 'OPTIONS') { 
-        return res.status(200).end(); 
-    }
-
+exports.handler = async (event, context) => {
     const client = new ImapFlow({
         host: 'imap.qq.com',
         port: 993,
@@ -23,15 +17,11 @@ module.exports = async (req, res) => {
     try {
         await client.connect();
         let lock = await client.getMailboxLock('INBOX');
-        
         try {
-            // 1. 检索收件箱里的未读邮件 (unseen)
             let searchResult = await client.search({ unseen: true });
             if (searchResult && searchResult.length > 0) {
-                // 取最新发来的最多 3 封未读邮件
                 let targetSeq = searchResult.slice(-3);
                 let range = targetSeq.join(',');
-
                 for await (let message of client.fetch(range, { envelope: true, source: true })) {
                     let parsed = await simpleParser(message.source);
                     messages.push({
@@ -49,18 +39,28 @@ module.exports = async (req, res) => {
         }
         await client.logout();
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return {
+            statusCode: 500,
+            body: JSON.stringify({ error: err.message })
+        };
     }
 
-    // 3. 如果没有未读邮件，明确告知 AI
     if (messages.length === 0) {
-        return res.status(200).json({
-            success: true,
-            count: 0,
-            emails: [],
-            notice: "当前没有收到新的未读邮件（之前的邮件已阅读过，对方尚未回复）。"
-        });
+        return {
+            statusCode: 200,
+            headers: { "Access-Control-Allow-Origin": "*" },
+            body: JSON.stringify({
+                success: true,
+                count: 0,
+                emails: [],
+                notice: "当前没有收到新的未读邮件（之前的邮件已阅读过，对方尚未回复）。"
+            })
+        };
     }
 
-    return res.status(200).json({ success: true, count: messages.length, emails: messages });
+    return {
+        statusCode: 200,
+        headers: { "Access-Control-Allow-Origin": "*" },
+        body: JSON.stringify({ success: true, count: messages.length, emails: messages })
+    };
 };
