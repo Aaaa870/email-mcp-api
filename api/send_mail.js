@@ -1,39 +1,48 @@
 const nodemailer = require('nodemailer');
-module.exports = async (req, res) =>{
-res.setHeader('Access-Control-Allow-Origin', '*');
-res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS');
 
-if (req.method === 'OPTIONS') {
-    return res.status(200).end();
-}
-
-const { subject, content, sender, senderName, sender_name, sendername } = req.body || req.query || {}; 
-
-if (!subject || !content) {
-    return res.status(400).json({ error: '缺少 subject 或 content 参数' });
-}
-
-const displayName = sender || senderName || sender_name || sendername || 'AI Companion';
-
-const transporter = nodemailer.createTransport({
-    host: 'smtp.qq.com',
-    port: 465,
-    secure: true,
-    auth: {
-        user: process.env.QQ_EMAIL,
-        pass: process.env.QQ_AUTH_CODE
+exports.handler = async (event, context) => {
+    if (event.httpMethod === 'OPTIONS') {
+        return { statusCode: 200, headers: { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST, GET, OPTIONS" } };
     }
-});
 
-try {
-    const info = await transporter.sendMail({
-        from: `"${displayName}" <${process.env.QQ_EMAIL}>`,
-        to: process.env.TO_EMAIL || process.env.QQ_EMAIL,
-        subject: subject,
-        text: content
+    let body = {};
+    try { body = JSON.parse(event.body || '{}'); } catch(e) {}
+    
+    const { subject, content, sender, senderName, sender_name, sendername } = body; 
+
+    if (!subject || !content) {
+        return { statusCode: 400, body: JSON.stringify({ error: '缺少 subject 或 content 参数' }) };
+    }
+
+    const displayName = sender || senderName || sender_name || sendername || 'AI Companion';
+
+    const transporter = nodemailer.createTransport({
+        host: 'smtp.qq.com',
+        port: 465,
+        secure: true,
+        auth: {
+            user: process.env.QQ_EMAIL,
+            pass: process.env.QQ_AUTH_CODE
+        }
     });
-    return res.status(200).json({ success: true, messageId: info.messageId });
-} catch (err) {
-    return res.status(500).json({ error: err.message });
-}
+
+    try {
+        const info = await transporter.sendMail({
+            from: `"${displayName}" <${process.env.QQ_EMAIL}>`,
+            to: process.env.TO_EMAIL || process.env.QQ_EMAIL,
+            subject: subject,
+            text: content
+        });
+        return {
+            statusCode: 200,
+            headers: { "Access-Control-Allow-Origin": "*" },
+            body: JSON.stringify({ success: true, messageId: info.messageId })
+        };
+    } catch (err) {
+        return {
+            statusCode: 500,
+            headers: { "Access-Control-Allow-Origin": "*" },
+            body: JSON.stringify({ error: err.message })
+        };
+    }
 };
