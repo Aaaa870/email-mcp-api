@@ -1,14 +1,14 @@
-// api/mcp.js - Email MCP 完整版 v2.1
-// 工具：send_mail / check_mail / get_mail_detail / list_mails_by_date
-//       read_sent / list_folders / move_mail
+// api/mcp.js - Email MCP 终极防拦截版 v2.2
+// 修复小手机 Failed to fetch 的 CORS 拦截问题
 
 const nodemailer = require('nodemailer');
 
-// ---------- 通用响应 ----------
+// ---------- 通用响应：补全浏览器要求的跨域头 ----------
 const CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Headers": "*",
     "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
+    "Access-Control-Expose-Headers": "*", // 新增：允许前端读取所有响应头
     "Content-Type": "application/json"
 };
 
@@ -42,7 +42,7 @@ function makeImapClient() {
     });
 }
 
-// ---------- 附件读取：文本类读内容，二进制只给元信息 ----------
+// ---------- 附件读取 ----------
 function extractAttachments(parsed) {
     if (!parsed.attachments || parsed.attachments.length === 0) return [];
     return parsed.attachments.map(att => {
@@ -59,7 +59,6 @@ function extractAttachments(parsed) {
     });
 }
 
-// 解析一封邮件 -> 精简对象
 async function parseMessage(message, includeSource = true) {
     const { simpleParser } = require('mailparser');
     let parsed = {};
@@ -77,7 +76,6 @@ async function parseMessage(message, includeSource = true) {
     };
 }
 
-// 获取所有可选文件夹（跳过 Noselect 容器节点）
 async function getAllFolders(client) {
     const folders = [];
     for await (const folder of client.list()) {
@@ -101,7 +99,6 @@ function resolveFolderName(input, allFolders) {
     const noSpaceMatch = allFolders.find(f => normalize(f) === nInput);
     if (noSpaceMatch) return noSpaceMatch;
 
-    // 包含匹配：双向，取最短候选（避免匹配到过长的父级路径）
     const contains = allFolders
         .filter(f => normalize(f).includes(nInput) || nInput.includes(normalize(f)))
         .sort((a, b) => a.length - b.length);
@@ -110,7 +107,6 @@ function resolveFolderName(input, allFolders) {
     return null;
 }
 
-// 在指定文件夹里按日期找邮件
 async function findMailsByDateInFolder(client, folderPath, dateStr) {
     const results = [];
     let lock;
@@ -400,7 +396,6 @@ async function toolMoveMail(args) {
     const source = args.source_folder || 'INBOX';
     await client.connect();
     try {
-        // 内部实时拉取文件夹列表
         const allFolders = await getAllFolders(client);
         const resolved = resolveFolderName(args.target_folder, allFolders);
         if (!resolved) {
@@ -425,8 +420,22 @@ async function toolMoveMail(args) {
 
 // ---------- 主入口 ----------
 exports.handler = async (event, context) => {
+    // 1. 处理 CORS 预检
     if (event.httpMethod === 'OPTIONS') {
-        return { statusCode: 200, headers: CORS_HEADERS };
+        return { 
+            statusCode: 204, // 204 比 200 更符合浏览器预检预期
+            headers: CORS_HEADERS,
+            body: "" 
+        };
+    }
+
+    // 2. 有些 MCP 客户端会发 GET 请求来探测 SSE，我们返回 200 空响应防止报错
+    if (event.httpMethod === 'GET') {
+        return { 
+            statusCode: 200, 
+            headers: CORS_HEADERS, 
+            body: "" 
+        };
     }
 
     let body;
@@ -444,7 +453,7 @@ exports.handler = async (event, context) => {
         return rpcOk(body.id, {
             protocolVersion: "2025-03-26",
             capabilities: { tools: {} },
-            serverInfo: { name: "Email MCP", version: "2.1.0" }
+            serverInfo: { name: "Email MCP", version: "2.2.0" }
         });
     }
 
