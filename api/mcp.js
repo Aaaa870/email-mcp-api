@@ -1,4 +1,4 @@
-// api/mcp.js - v6.0 结构修复版（回到顺序执行，去掉收尾竞态）
+// api/mcp.js - v6.1 连接阶段修复版
 const nodemailer = require('nodemailer');
 const { ImapFlow } = require('imapflow');
 const { simpleParser } = require('mailparser');
@@ -45,46 +45,42 @@ function withTimeout(promise, ms = 12000, errorMsg = "操作超时") {
     return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
 }
 
+// ✅ v6.1：给 imapflow 自己设握手/socket 超时，不再从外面掐连接
 function makeImapClient() {
     return new ImapFlow({
         host: 'imap.qq.com', port: 993, secure: true,
         auth: { user: process.env.QQ_EMAIL, pass: process.env.QQ_AUTH_CODE },
-        logger: false, tls: { rejectUnauthorized: false }
+        logger: false, tls: { rejectUnauthorized: false },
+        greetingTimeout: 5000,   // 等服务器问候最多 5 秒
+        socketTimeout: 8000      // socket 慢最多 8 秒
     });
 }
 
-// ✅ v6.0 核心修复：回到顺序执行结构，去掉"race fn + 收尾 logout"的竞态。
-// 连接单独 3 秒超时；fn 顺序跑，操作级 6 秒超时兜底；收尾只 close 不 logout，并接住 fn 后台 reject。
+// ✅ v6.1：连接阶段不 race、不 close；操作阶段 race + 6秒 + 只 close 不 logout
 async function withImap(fn, ms = 6000) {
     const client = makeImapClient();
-    let connectTimer;
     let fnPromise;
-
-    const connectTimeout = new Promise((_, reject) => {
-        connectTimer = setTimeout(() => reject(new Error("邮箱连接超时")), 3000);
-    });
     try {
-        await Promise.race([client.connect(), connectTimeout]);
-    } catch (e) {
-        clearTimeout(connectTimer);
-        try { client.close(); } catch (_) {}
-        throw e;
-    }
-    clearTimeout(connectTimer);
+        // 连接交给 imapflow 自己的 greetingTimeout/socketTimeout 兜底，外面不掐
+        await client.connect();
 
-    let opTimer;
-    const opTimeout = new Promise((_, reject) => {
-        opTimer = setTimeout(() => reject(new Error("邮箱操作超时")), ms);
-    });
-    try {
-        fnPromise = fn(client);
-        const result = await Promise.race([fnPromise, opTimeout]);
-        return result;
+        let opTimer;
+        const opTimeout = new Promise((_, reject) => {
+            opTimer = setTimeout(() => reject(new Error("邮箱操作超时")), ms);
+        });
+        try {
+            fnPromise = fn(client);
+            const result = await Promise.race([fnPromise, opTimeout]);
+            return result;
+        } finally {
+            clearTimeout(opTimer);
+            if (fnPromise && typeof fnPromise.catch === 'function') fnPromise.catch(() => {});
+        }
     } finally {
-        clearTimeout(opTimer);
-        // 只硬 close，绝不 logout（logout 会发 LOGOUT 命令，撞在途命令）
-        if (fnPromise && typeof fnPromise.catch === 'function') fnPromise.catch(() => {});
-        try { client.close(); } catch (_) {}
+        // 只在连接可用时 close；connect 失败时 imapflow 自己已清理，不再 close 去撞后台 ENABLE
+        if (client.usable) {
+            try { client.close(); } catch (_) {}
+        }
     }
 }
 
@@ -547,7 +543,7 @@ exports.handler = async (event, context) => {
         return rpcOk(body.id, {
             protocolVersion: "2025-03-26",
             capabilities: { tools: {} },
-            serverInfo: { name: "Email MCP V6.0", version: "6.0.0" }
+            serverInfo: { name: "Email MCP V6.1", version: "6.1.0" }
         });
     }
     if (body.method === 'tools/list') return rpcOk(body.id, { tools: TOOLS });
