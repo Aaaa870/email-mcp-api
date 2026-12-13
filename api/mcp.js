@@ -1,4 +1,4 @@
-// api/mcp.js - v5.9 终版（功能全保留 + 两处优化）
+// api/mcp.js - v6.0 结构修复版（回到顺序执行，去掉收尾竞态）
 const nodemailer = require('nodemailer');
 const { ImapFlow } = require('imapflow');
 const { simpleParser } = require('mailparser');
@@ -53,27 +53,42 @@ function makeImapClient() {
     });
 }
 
-// ✅ 收尾竞态已修：超时只 reject，finally 判 usable 再 logout/close
+// ✅ v6.0 核心修复：回到顺序执行结构，去掉"race fn + 收尾 logout"的竞态。
+// 连接单独 3 秒超时；fn 顺序跑，操作级 6 秒超时兜底；收尾只 close 不 logout，并接住 fn 后台 reject。
 async function withImap(fn, ms = 6000) {
     const client = makeImapClient();
-    let timer;
-    const timeoutPromise = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error("邮箱操作超时")), ms);
+    let connectTimer;
+    let fnPromise;
+
+    const connectTimeout = new Promise((_, reject) => {
+        connectTimer = setTimeout(() => reject(new Error("邮箱连接超时")), 3000);
     });
     try {
-        await Promise.race([client.connect(), timeoutPromise]);
-        const result = await Promise.race([fn(client), timeoutPromise]);
+        await Promise.race([client.connect(), connectTimeout]);
+    } catch (e) {
+        clearTimeout(connectTimer);
+        try { client.close(); } catch (_) {}
+        throw e;
+    }
+    clearTimeout(connectTimer);
+
+    let opTimer;
+    const opTimeout = new Promise((_, reject) => {
+        opTimer = setTimeout(() => reject(new Error("邮箱操作超时")), ms);
+    });
+    try {
+        fnPromise = fn(client);
+        const result = await Promise.race([fnPromise, opTimeout]);
         return result;
     } finally {
-        clearTimeout(timer);
-        try {
-            if (client.usable) await client.logout().catch(() => {});
-            else try { client.close(); } catch (e) {}
-        } catch (e) {}
+        clearTimeout(opTimer);
+        // 只硬 close，绝不 logout（logout 会发 LOGOUT 命令，撞在途命令）
+        if (fnPromise && typeof fnPromise.catch === 'function') fnPromise.catch(() => {});
+        try { client.close(); } catch (_) {}
     }
 }
 
-// ✅ 文件夹缓存（5分钟），并带上 flags，count_mails 可跳过 \Noselect
+// ✅ 文件夹缓存（5分钟），带 flags，count_mails 可跳过 \Noselect
 let _folderCache = null;
 let _folderCacheTime = 0;
 async function getFolders(client) {
@@ -532,7 +547,7 @@ exports.handler = async (event, context) => {
         return rpcOk(body.id, {
             protocolVersion: "2025-03-26",
             capabilities: { tools: {} },
-            serverInfo: { name: "Email MCP V5.9", version: "5.9.0" }
+            serverInfo: { name: "Email MCP V6.0", version: "6.0.0" }
         });
     }
     if (body.method === 'tools/list') return rpcOk(body.id, { tools: TOOLS });
