@@ -1,4 +1,4 @@
-// api/mcp.js - v6.1 连接阶段修复版
+// api/mcp.js - v6.2 终版（收尾不主动断连，结构终结 NoConnection）
 const nodemailer = require('nodemailer');
 const { ImapFlow } = require('imapflow');
 const { simpleParser } = require('mailparser');
@@ -45,23 +45,22 @@ function withTimeout(promise, ms = 12000, errorMsg = "操作超时") {
     return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
 }
 
-// ✅ v6.1：给 imapflow 自己设握手/socket 超时，不再从外面掐连接
+// 给 imapflow 自己设握手/socket 超时，不从外面掐连接
 function makeImapClient() {
     return new ImapFlow({
         host: 'imap.qq.com', port: 993, secure: true,
         auth: { user: process.env.QQ_EMAIL, pass: process.env.QQ_AUTH_CODE },
         logger: false, tls: { rejectUnauthorized: false },
-        greetingTimeout: 5000,   // 等服务器问候最多 5 秒
-        socketTimeout: 8000      // socket 慢最多 8 秒
+        greetingTimeout: 5000,
+        socketTimeout: 8000
     });
 }
 
-// ✅ v6.1：连接阶段不 race、不 close；操作阶段 race + 6秒 + 只 close 不 logout
+// ✅ v6.2：收尾不 logout、不 close；挂 error 监听兜底；接住 fn 后台 reject
 async function withImap(fn, ms = 6000) {
     const client = makeImapClient();
     let fnPromise;
     try {
-        // 连接交给 imapflow 自己的 greetingTimeout/socketTimeout 兜底，外面不掐
         await client.connect();
 
         let opTimer;
@@ -77,14 +76,12 @@ async function withImap(fn, ms = 6000) {
             if (fnPromise && typeof fnPromise.catch === 'function') fnPromise.catch(() => {});
         }
     } finally {
-        // 只在连接可用时 close；connect 失败时 imapflow 自己已清理，不再 close 去撞后台 ENABLE
-        if (client.usable) {
-            try { client.close(); } catch (_) {}
-        }
+        // 不主动断连接：交给运行时回收，避免撞在途命令
+        try { client.on('error', () => {}); } catch (_) {}
     }
 }
 
-// ✅ 文件夹缓存（5分钟），带 flags，count_mails 可跳过 \Noselect
+// 文件夹缓存（5分钟），带 flags，count_mails 可跳过 \Noselect
 let _folderCache = null;
 let _folderCacheTime = 0;
 async function getFolders(client) {
@@ -440,7 +437,7 @@ async function toolCountMails() {
     }, 6000);
 }
 
-// ✅ 全量统计（扫最近500封=全量），带安全上限防超时
+// 全量统计（扫最近500封=全量），带安全上限防超时
 async function toolCountByPerson(args) {
     const folderArg = (args.folder || '').trim();
     let personArg = (args.email_or_name || '').trim();
@@ -543,7 +540,7 @@ exports.handler = async (event, context) => {
         return rpcOk(body.id, {
             protocolVersion: "2025-03-26",
             capabilities: { tools: {} },
-            serverInfo: { name: "Email MCP V6.1", version: "6.1.0" }
+            serverInfo: { name: "Email MCP V6.2", version: "6.2.0" }
         });
     }
     if (body.method === 'tools/list') return rpcOk(body.id, { tools: TOOLS });
