@@ -1,4 +1,4 @@
-// api/mcp.js - v6.3 最终版（绕开 imapflow 的 list() 抽风问题 + 兜底）
+// api/mcp.js - v6.4 修复版（修复 list 死循环报错 + 发信超时优化 + 详细报错）
 const nodemailer = require('nodemailer');
 const { ImapFlow } = require('imapflow');
 const { simpleParser } = require('mailparser');
@@ -78,7 +78,7 @@ async function withImap(fn, ms = 6000) {
     }
 }
 
-// ✅ v6.3：修复 imapflow 的 client.list() 在部分环境下不是 async iterable 的问题，并提供极强兜底
+// ✅ v6.4：彻底修复 imapflow 的 client.list() 语法问题，移除不存在的 client.exec 兜底
 let _folderCache = null;
 let _folderCacheTime = 0;
 async function getFolders(client) {
@@ -87,29 +87,14 @@ async function getFolders(client) {
     
     const folders = [];
     try {
-        // 优先尝试标准写法
-        for await (const f of client.list()) {
+        // 正确的写法：先 await 拿到数组，再用普通 for...of 遍历
+        const list = await client.list();
+        for (const f of list) {
             folders.push({ path: f.path, name: f.name, flags: f.flags });
         }
     } catch (err) {
-        // 如果标准写法报错（比如 list 找不到），改用底层 LIST 命令
-        try {
-            const listResult = await client.exec('LIST', '""', '*');
-            for (const line of listResult) {
-                const match = line.match(/^\* LIST \([^\)]*\) "[^"]*" "([^"]*)"$/i);
-                if (match) {
-                    folders.push({ path: match[1], name: match[1], flags: new Set() });
-                } else {
-                    const parts = line.split('"');
-                    if (parts.length >= 3) {
-                        folders.push({ path: parts[parts.length - 2], name: parts[parts.length - 2], flags: new Set() });
-                    }
-                }
-            }
-        } catch (e2) {
-            // 啥都没拿到就抛出这个真实原因，方便排查
-            throw new Error(`获取文件夹列表失败：${err.message}`);
-        }
+        // 如果这里报错，直接把真实的错误原因抛出去，不再用会二次报错的 client.exec
+        throw new Error(`获取文件夹列表失败：${err.message}`);
     }
 
     if (folders.length === 0) {
@@ -282,7 +267,11 @@ async function toolSendMail(args) {
         mailOptions.attachments = [{ filename: filename.endsWith('.txt') ? filename : filename + '.txt', content: args.attachment_content }];
     }
     try {
-        await withTimeout(transporter.sendMail(mailOptions), 9000, "发信超时");
+        // 放宽超时时间到 15 秒，避免网络波动导致误判
+        await withTimeout(transporter.sendMail(mailOptions), 15000, "发信超时");
+    } catch (err) {
+        // 捕获并抛出真实的底层错误，方便排查
+        throw new Error(`SMTP发信失败：${err.message}`);
     } finally {
         try { transporter.close(); } catch (e) {}
     }
@@ -567,7 +556,7 @@ exports.handler = async (event, context) => {
         return rpcOk(body.id, {
             protocolVersion: "2025-03-26",
             capabilities: { tools: {} },
-            serverInfo: { name: "Email MCP V6.3", version: "6.3.0" }
+            serverInfo: { name: "Email MCP V6.4", version: "6.4.0" }
         });
     }
     if (body.method === 'tools/list') return rpcOk(body.id, { tools: TOOLS });
@@ -592,6 +581,10 @@ exports.handler = async (event, context) => {
         } catch (err) {
             const msg = err && err.message ? err.message : String(err);
             const isTimeout = /超时|timeout/i.test(msg);
+            // 如果是发信错误，原样把 SMTP 的报错信息返回给用户，方便排查
+            if (name === 'send_mail' && msg.startsWith('SMTP发信失败：')) {
+                return rpcText(body.id, msg, true);
+            }
             const text = isTimeout ? pickStyle(TIMEOUT_STYLES, name, msg) : pickStyle(ERROR_STYLES, name, msg);
             return rpcText(body.id, text, true);
         }
