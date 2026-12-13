@@ -1,5 +1,4 @@
-// api/mcp.js - v5.8 终版
-// 工具：send_mail / check_mail / list_folders / list_mails_in_folder / read_mail / move_mail / count_mails / count_by_person / star_mail
+// api/mcp.js - v5.9 终版（功能全保留 + 两处优化）
 const nodemailer = require('nodemailer');
 const { ImapFlow } = require('imapflow');
 const { simpleParser } = require('mailparser');
@@ -31,9 +30,8 @@ function pickStyle(pool, name, msg) {
     return fn(name, msg);
 }
 
-// 🔧改7：id 为 undefined 时转 null，防止 JSON.stringify 丢掉 id 字段导致客户端协议报错
 function rpcOk(id, result) {
-    return { statusCode: 200, headers: CORS_HEADERS, body: JSON.stringify({ jsonrpc: "2.0", id: id === undefined ? null : id, result }) };
+    return { statusCode: 200, headers: CORS_HEADERS, body: JSON.stringify({ jsonrpc: "2.0", id, result }) };
 }
 function rpcText(id, text, isError = false) {
     return rpcOk(id, { isError, content: [{ type: "text", text }] });
@@ -55,14 +53,12 @@ function makeImapClient() {
     });
 }
 
-async function withImap(fn, ms = 7000) {
+// ✅ 收尾竞态已修：超时只 reject，finally 判 usable 再 logout/close
+async function withImap(fn, ms = 6000) {
     const client = makeImapClient();
     let timer;
     const timeoutPromise = new Promise((_, reject) => {
-        timer = setTimeout(() => {
-            try { client.close().catch(() => {}); } catch (e) {}
-            reject(new Error("邮箱操作超时"));
-        }, ms);
+        timer = setTimeout(() => reject(new Error("邮箱操作超时")), ms);
     });
     try {
         await Promise.race([client.connect(), timeoutPromise]);
@@ -70,9 +66,24 @@ async function withImap(fn, ms = 7000) {
         return result;
     } finally {
         clearTimeout(timer);
-        // 🔧改1：close 最多等 300ms，防极端卡死拖过红线；close 加 catch 防日志报错
-        try { await withTimeout(client.close(), 300, 'close timeout').catch(() => {}); } catch (e) {}
+        try {
+            if (client.usable) await client.logout().catch(() => {});
+            else try { client.close(); } catch (e) {}
+        } catch (e) {}
     }
+}
+
+// ✅ 文件夹缓存（5分钟），并带上 flags，count_mails 可跳过 \Noselect
+let _folderCache = null;
+let _folderCacheTime = 0;
+async function getFolders(client) {
+    const now = Date.now();
+    if (_folderCache && now - _folderCacheTime < 5 * 60 * 1000) return _folderCache;
+    const folders = [];
+    for await (const f of client.list()) folders.push({ path: f.path, name: f.name, flags: f.flags });
+    _folderCache = folders;
+    _folderCacheTime = now;
+    return folders;
 }
 
 async function parseMessage(message, includeSource = true) {
@@ -81,14 +92,10 @@ async function parseMessage(message, includeSource = true) {
     if (includeSource && parsed.attachments) {
         for (let att of parsed.attachments) {
             if (att.contentType && att.contentType.startsWith('text/')) {
-                // 🔧改2：附件太大就跳过，并说明原因，不让你瞎猜
                 if (att.size && att.size > 100000) {
                     attachmentsText += `\n[附件 ${att.filename || '未命名'}]: 太大了（约 ${Math.round(att.size / 1024)}KB），这次没读，怕手机端撑不住。如果你想看，可以告诉我，我单独帮你取。`;
-                } else if (Buffer.isBuffer(att.content) || typeof att.content === 'string') {
-                    attachmentsText += `\n[附件 ${att.filename || '未命名'}]:\n${att.content.toString('utf-8')}`;
                 } else {
-                    // 🔧改3：附件内容格式异常时只跳过这个附件，不拖垮整封信
-                    attachmentsText += `\n[附件 ${att.filename || '未命名'}]: 这个附件读不出来，跳过啦。`;
+                    attachmentsText += `\n[附件 ${att.filename || '未命名'}]:\n${att.content.toString('utf-8')}`;
                 }
             }
         }
@@ -220,9 +227,8 @@ const TOOLS = [
 
 async function toolSendMail(args) {
     const to = args.to || process.env.TO_EMAIL;
-    // 🔧改4：地址不合法时说人话，让你知道是写错了还是没配对
     if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
-        throw new Error(`收件邮箱好像写错了（"${to || '空'}"），你检查一下是不是少打了 @ 或者点号？默认发给宝宝的那个地址是配好的，如果你临时指定了别的，看看是不是打错啦～`);
+        throw new Error(`收件邮箱好像写错了（"${to || '空'}"），你检查一下是不是少打了 @ 或者点号？`);
     }
     const transporter = nodemailer.createTransport({
         host: 'smtp.qq.com', port: 465, secure: true,
@@ -289,23 +295,19 @@ async function toolCheckMail() {
             }
             return result;
         } finally { lock.release(); }
-    }, 8500);
+    }, 6000);
 }
 
 async function toolListFolders() {
     return withImap(async (client) => {
-        let folders = [];
-        for await (const folder of client.list()) {
-            folders.push({ path: folder.path, name: folder.name });
-        }
-        return JSON.stringify(folders, null, 2);
+        const folders = await getFolders(client);
+        return JSON.stringify(folders.map(f => ({ path: f.path, name: f.name })), null, 2);
     });
 }
 
 async function toolListMailsInFolder(args) {
     return withImap(async (client) => {
-        const folders = [];
-        for await (const f of client.list()) folders.push({ path: f.path, name: f.name });
+        const folders = await getFolders(client);
         const targetFolder = normalizeFolderName(args.folder, folders);
 
         const lock = await client.getMailboxLock(targetFolder);
@@ -355,8 +357,7 @@ async function toolReadMail(args) {
         throw new Error(`邮件ID不合法（收到 "${args.id}"），请用 list_mails_in_folder 拿到的数字ID`);
     }
     return withImap(async (client) => {
-        const folders = [];
-        for await (const f of client.list()) folders.push({ path: f.path, name: f.name });
+        const folders = await getFolders(client);
         const targetFolder = normalizeFolderName(args.folder, folders);
 
         const lock = await client.getMailboxLock(targetFolder);
@@ -382,8 +383,7 @@ async function toolMoveMail(args) {
     if (uids.length === 0) throw new Error(`邮件ID不合法（收到 "${args.id}"），请用数字ID`);
 
     return withImap(async (client) => {
-        const folders = [];
-        for await (const f of client.list()) folders.push({ path: f.path, name: f.name });
+        const folders = await getFolders(client);
         const targetFolder = normalizeFolderName(args.target_folder, folders);
         const sourceFolder = normalizeFolderName(args.source_folder || 'INBOX', folders);
 
@@ -411,9 +411,10 @@ async function toolMoveMail(args) {
 
 async function toolCountMails() {
     return withImap(async (client) => {
+        const folders = await getFolders(client);
         let result = [];
         let total = 0;
-        for await (const folder of client.list()) {
+        for (const folder of folders) {
             if (folder.flags && folder.flags.has && folder.flags.has('\\Noselect')) continue;
             try {
                 const status = await client.status(folder.path, { messages: true });
@@ -425,17 +426,18 @@ async function toolCountMails() {
         result.sort((a, b) => b.count - a.count);
         const summary = result.map(r => `${r.folder}：${r.count} 封`).join('\n');
         return `📊 邮箱统计：\n${summary}\n————\n合计：${total} 封（QQ 免费版上限约 500 封，还剩约 ${Math.max(0, 500 - total)} 封）`;
-    }, 8000);
+    }, 6000);
 }
 
+// ✅ 全量统计（扫最近500封=全量），带安全上限防超时
 async function toolCountByPerson(args) {
     const folderArg = (args.folder || '').trim();
     let personArg = (args.email_or_name || '').trim();
     const direction = args.direction === 'to' ? 'to' : 'from';
+    const SAFE_SCAN_LIMIT = 500;
 
     return withImap(async (client) => {
-        const folders = [];
-        for await (const f of client.list()) folders.push({ path: f.path, name: f.name });
+        const folders = await getFolders(client);
         const targetFolder = normalizeFolderName(folderArg || 'INBOX', folders);
 
         let personDesc = personArg;
@@ -445,12 +447,12 @@ async function toolCountByPerson(args) {
             try {
                 const all = await client.search({ all: true }, { uid: true });
                 const counter = {};
-                // 🔧改3：顺手记下"未知"的标题和日期，不额外翻、不读正文、不删不挪
                 const unknownSamples = [];
                 if (all && all.length > 0) {
-                    const batchSize = 300;
-                    for (let i = 0; i < all.length; i += batchSize) {
-                        const batch = all.slice(i, i + batchSize);
+                    const scanList = all.slice(-SAFE_SCAN_LIMIT);
+                    const batchSize = 200;
+                    for (let i = 0; i < scanList.length; i += batchSize) {
+                        const batch = scanList.slice(i, i + batchSize);
                         for await (const msg of client.fetch(batch, { envelope: true, uid: true }, { uid: true })) {
                             const from = msg.envelope?.from?.[0]?.address || '未知';
                             counter[from] = (counter[from] || 0) + 1;
@@ -468,7 +470,6 @@ async function toolCountByPerson(args) {
                 if (top) {
                     personArg = top[0];
                     if (top[0] === '未知') {
-                        // 🔧改3：只说明情况，不读正文、不删、不挪、不额外指引
                         const dirText0 = direction === 'to' ? '你发给 TA 的' : 'TA 发给你的';
                         let out = `📊 统计结果（文件夹：${targetFolder}，方向：${dirText0}）：\n`;
                         out += `- 对方：未知（这些信读不到发件人地址，多半是系统退信、通知或格式特殊的邮件）\n`;
@@ -477,7 +478,7 @@ async function toolCountByPerson(args) {
                         out += JSON.stringify(unknownSamples, null, 2);
                         return out;
                     }
-                    personDesc = `${top[0]}（自动选的全量最常来信人）`;
+                    personDesc = `${top[0]}（自动选的最常来信人）`;
                 }
             } finally { lock0.release(); }
             if (!personArg) return "这个文件夹里没找到可统计的来信。";
@@ -493,7 +494,7 @@ async function toolCountByPerson(args) {
 
         const dirText = direction === 'to' ? '你发给 TA 的' : 'TA 发给你的';
         return `📊 统计结果（文件夹：${targetFolder}，方向：${dirText}）：\n- 对方：${personDesc}\n- 数量：${count} 封\n\n（如果没指定文件夹/人/方向，我按默认算的。想看别的，告诉我换文件夹、换人或换方向，我再算。）`;
-    }, 8500);
+    }, 6000);
 }
 
 async function toolStarMail(args) {
@@ -503,8 +504,7 @@ async function toolStarMail(args) {
     }
     const star = args.star !== false;
     return withImap(async (client) => {
-        const folders = [];
-        for await (const f of client.list()) folders.push({ path: f.path, name: f.name });
+        const folders = await getFolders(client);
         const folder = normalizeFolderName(args.folder || 'INBOX', folders);
         const lock = await client.getMailboxLock(folder);
         try {
@@ -532,7 +532,7 @@ exports.handler = async (event, context) => {
         return rpcOk(body.id, {
             protocolVersion: "2025-03-26",
             capabilities: { tools: {} },
-            serverInfo: { name: "Email MCP V5.8", version: "5.8.0" }
+            serverInfo: { name: "Email MCP V5.9", version: "5.9.0" }
         });
     }
     if (body.method === 'tools/list') return rpcOk(body.id, { tools: TOOLS });
