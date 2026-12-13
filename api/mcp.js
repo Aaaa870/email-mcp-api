@@ -1,4 +1,5 @@
-// api/mcp.js - v3.6 终极完美版 (整合附件彩蛋 + 修复星标名称)
+// api/mcp.js - v5.8 终版
+// 工具：send_mail / check_mail / list_folders / list_mails_in_folder / read_mail / move_mail / count_mails / count_by_person / star_mail
 const nodemailer = require('nodemailer');
 const { ImapFlow } = require('imapflow');
 const { simpleParser } = require('mailparser');
@@ -10,16 +11,40 @@ const CORS_HEADERS = {
     "Content-Type": "application/json"
 };
 
+const ERROR_STYLES = [
+    (name, msg) => `呜…工具 ${name} 出小差错了 (｡í _ ì｡)\n具体原因：${msg}\n宝宝看看这个原因，对照着改一下就好啦～`,
+    (name, msg) => `哎呀呀，工具 ${name} 没跑起来 ,,ᗜ - ᗜ,,\n具体原因：${msg}\n别慌别慌，按原因排查一下嘛～`,
+    (name, msg) => `工具 ${name} 卡住啦 ˃ ˄ ˂̥̥\n具体原因：${msg}\n宝宝看看是不是哪里没对上，改一下就好～`,
+    (name, msg) => `嘿咻！工具 ${name} 摔了一跤 ᗜ ˰ ᗜ\n具体原因：${msg}\n对照原因改改，马上就能好～`,
+    (name, msg) => `工具 ${name} 闹脾气了 (ー´ー)\n具体原因：${msg}\n宝宝别急，慢慢排查就好～`
+];
+
+const TIMEOUT_STYLES = [
+    (name) => `呜…工具 ${name} 等太久啦，先不等了 (｡í _ ì｡)\n稍后再试一次好不好～或者分几次来～`,
+    (name) => `工具 ${name} 等得花都谢了 /ᐠ - ˕ -マ Ⳋ\n稍后再试，或者分几次操作～`,
+    (name) => `哎呀，工具 ${name} 超时啦 ˶>ヮ<˶\n不怪你，网络的事，歇一下再试嘛～`,
+    (name) => `工具 ${name} 等不到结果呢 ᗜ ˰ ᗜ\n先放一放，过会儿再来～`
+];
+
+function pickStyle(pool, name, msg) {
+    const fn = pool[Math.floor(Math.random() * pool.length)];
+    return fn(name, msg);
+}
+
+// 🔧改7：id 为 undefined 时转 null，防止 JSON.stringify 丢掉 id 字段导致客户端协议报错
 function rpcOk(id, result) {
-    return { statusCode: 200, headers: CORS_HEADERS, body: JSON.stringify({ jsonrpc: "2.0", id, result }) };
+    return { statusCode: 200, headers: CORS_HEADERS, body: JSON.stringify({ jsonrpc: "2.0", id: id === undefined ? null : id, result }) };
 }
 function rpcText(id, text, isError = false) {
     return rpcOk(id, { isError, content: [{ type: "text", text }] });
 }
 
-function withTimeout(promise, ms = 8500, errorMsg = "操作超时，请稍后再试") {
-    let timeout = new Promise((_, reject) => setTimeout(() => reject(new Error(errorMsg)), ms));
-    return Promise.race([promise, timeout]);
+function withTimeout(promise, ms = 12000, errorMsg = "操作超时") {
+    let timer;
+    const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(errorMsg)), ms);
+    });
+    return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
 }
 
 function makeImapClient() {
@@ -30,14 +55,41 @@ function makeImapClient() {
     });
 }
 
-async function parseMessageFast(message) {
-    const parsed = await simpleParser(message.source);
+async function withImap(fn, ms = 7000) {
+    const client = makeImapClient();
+    let timer;
+    const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+            try { client.close().catch(() => {}); } catch (e) {}
+            reject(new Error("邮箱操作超时"));
+        }, ms);
+    });
+    try {
+        await Promise.race([client.connect(), timeoutPromise]);
+        const result = await Promise.race([fn(client), timeoutPromise]);
+        return result;
+    } finally {
+        clearTimeout(timer);
+        // 🔧改1：close 最多等 300ms，防极端卡死拖过红线；close 加 catch 防日志报错
+        try { await withTimeout(client.close(), 300, 'close timeout').catch(() => {}); } catch (e) {}
+    }
+}
+
+async function parseMessage(message, includeSource = true) {
+    const parsed = (includeSource && message.source) ? await simpleParser(message.source) : {};
     let attachmentsText = "";
-    // 恢复附件读取
-    if (parsed.attachments && parsed.attachments.length > 0) {
+    if (includeSource && parsed.attachments) {
         for (let att of parsed.attachments) {
             if (att.contentType && att.contentType.startsWith('text/')) {
-                attachmentsText += `\n[附件 ${att.filename}]:\n${att.content.toString('utf-8')}`;
+                // 🔧改2：附件太大就跳过，并说明原因，不让你瞎猜
+                if (att.size && att.size > 100000) {
+                    attachmentsText += `\n[附件 ${att.filename || '未命名'}]: 太大了（约 ${Math.round(att.size / 1024)}KB），这次没读，怕手机端撑不住。如果你想看，可以告诉我，我单独帮你取。`;
+                } else if (Buffer.isBuffer(att.content) || typeof att.content === 'string') {
+                    attachmentsText += `\n[附件 ${att.filename || '未命名'}]:\n${att.content.toString('utf-8')}`;
+                } else {
+                    // 🔧改3：附件内容格式异常时只跳过这个附件，不拖垮整封信
+                    attachmentsText += `\n[附件 ${att.filename || '未命名'}]: 这个附件读不出来，跳过啦。`;
+                }
             }
         }
     }
@@ -46,157 +98,425 @@ async function parseMessageFast(message) {
         subject: message.envelope?.subject || '无主题',
         from: message.envelope?.from?.[0]?.address || '未知发件人',
         date: message.envelope?.date ? new Date(message.envelope.date).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) : '',
-        content: (parsed.text || '（无正文）').trim() + attachmentsText
+        content: includeSource ? (parsed.text || '（无正文）').trim() + attachmentsText : undefined
     };
+}
+
+function normalizeFolderName(input, folders) {
+    if (!input || !input.trim()) return 'INBOX';
+    const trimmed = input.trim();
+    const exact = folders.find(f => f.path === trimmed);
+    if (exact) return exact.path;
+    if (trimmed.length < 2) return trimmed;
+    const lowerInput = trimmed.toLowerCase();
+    const matches = folders.filter(f =>
+        f.path.toLowerCase().includes(lowerInput) ||
+        lowerInput.includes(f.path.toLowerCase())
+    );
+    if (matches.length === 0) return trimmed;
+    matches.sort((a, b) => a.path.length - b.path.length);
+    return matches[0].path;
+}
+
+function dateToImapDay(dateStr) {
+    const d = new Date(dateStr + 'T12:00:00+08:00');
+    if (isNaN(d.getTime())) throw new Error("日期格式不对，请用 YYYY-MM-DD");
+    return d;
 }
 
 const TOOLS = [
     {
         name: "send_mail",
-        description: "发送电子邮件，可以附带 txt 小纸条。",
+        description: "发送电子邮件。默认发给宝宝。正文写公开的话；附件仅用于对方明确要求或写信人自己判断确实需要的隐秘心思，鼓励写出那些'不愿在人前展示表达，甚至不愿承认自己会这么想'的念头。不必每封信都加附件，附件需要对方额外下载，滥用会失去惊喜感。",
         inputSchema: {
             type: "object",
             properties: {
+                sender_name: { type: "string" },
+                to: { type: "string" },
                 subject: { type: "string" },
                 content: { type: "string" },
-                attachment_content: { type: "string", description: "txt附件的文字内容(可选)" }
+                attachment_content: { type: "string" },
+                attachment_name: { type: "string", description: "附件文件名，不传默认 小纸条.txt" }
             },
             required: ["content"]
         }
     },
     {
         name: "check_mail",
-        description: "读取收件箱里最新的未读邮件。",
+        description: "读取收件箱的最新未读邮件。返回未读总数 + 本次读的 2 封全文（已标已读）+ 剩余未读的标题列表（最多 10 个，未标已读）。想看下一批再调一次即可。",
         inputSchema: { type: "object", properties: {} }
     },
     {
-        name: "search_mail_by_date",
-        description: "按日期查找收件箱里的邮件列表（只返回标题和时间）。",
+        name: "list_folders",
+        description: "列出邮箱里所有的文件夹名称。",
+        inputSchema: { type: "object", properties: {} }
+    },
+    {
+        name: "list_mails_in_folder",
+        description: "在指定文件夹内，按日期(YYYY-MM-DD，只按天，不用管时分秒)或主题关键词搜索邮件列表（只返回标题和ID）。传 starred=true 只看收藏（星标）的信。最多返回最近 20 封，命中更多会说明情况。",
         inputSchema: {
             type: "object",
-            properties: { date: { type: "string", description: "格式 YYYY-MM-DD" } },
-            required: ["date"]
+            properties: {
+                folder: { type: "string" },
+                date: { type: "string", description: "格式 YYYY-MM-DD，只精确到天" },
+                subject_keyword: { type: "string" },
+                starred: { type: "boolean" }
+            }
         }
     },
     {
-        name: "read_mail_by_subject",
-        description: "根据邮件主题（或标题关键字）直接搜索并读取这封邮件的完整正文。如果你知道信的名字，用这个最快！",
+        name: "read_mail",
+        description: "根据邮件ID和所在文件夹，读取完整正文。",
         inputSchema: {
             type: "object",
-            properties: { 
-                subject_keyword: { type: "string", description: "邮件的主题或标题关键字" } 
-            },
-            required: ["subject_keyword"]
+            properties: { id: { type: "string" }, folder: { type: "string" } },
+            required: ["id", "folder"]
         }
     },
     {
         name: "move_mail",
-        description: "将邮件归档到「星标」或「已删除」文件夹。",
+        description: "把邮件挪到指定文件夹。挪信前先看清楚是哪封（标题/ID 对得上），确认后一次性挪完，不要挪一封调一次。挪错了也没关系，再挪回来就行。用户明确要求挪哪封就照做；用户没说、写信人自己觉得该挪（比如垃圾邮件），也可以自主判断挪走，挪完告诉用户挪了啥。",
+        inputSchema: {
+            type: "object",
+            properties: {
+                id: { type: "string", description: "单封传字符串，多封可传数组或逗号分隔" },
+                target_folder: { type: "string" },
+                source_folder: { type: "string" }
+            },
+            required: ["id", "target_folder"]
+        }
+    },
+    {
+        name: "count_mails",
+        description: "统计邮箱各文件夹的邮件数量，快速知道邮箱用了多少、还剩多少（QQ 免费版上限约 500 封）。",
+        inputSchema: { type: "object", properties: {} }
+    },
+    {
+        name: "count_by_person",
+        description: "统计和某人的邮件往来。用户没指定就按默认来：默认文件夹收件箱、默认方向'收到的'、默认统计'你最常往来的人'（全量统计，不是只看最近几封）。算完告诉用户按默认算的，想看别的再换。不要停下来问，直接算。",
+        inputSchema: {
+            type: "object",
+            properties: {
+                folder: { type: "string" },
+                email_or_name: { type: "string" },
+                direction: { type: "string", description: "from=收到的，to=发出去的，不传默认 from" }
+            }
+        }
+    },
+    {
+        name: "star_mail",
+        description: "收藏（打星标）或取消收藏一封邮件。传 star=false 取消。星标不会移动邮件，只是加标记，网页版也能看到。",
         inputSchema: {
             type: "object",
             properties: {
                 id: { type: "string" },
-                target: { type: "string", description: "只能填「星标」或「已删除」" }
+                folder: { type: "string" },
+                star: { type: "boolean" }
             },
-            required: ["id", "target"]
+            required: ["id"]
         }
     }
 ];
 
 async function toolSendMail(args) {
+    const to = args.to || process.env.TO_EMAIL;
+    // 🔧改4：地址不合法时说人话，让你知道是写错了还是没配对
+    if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
+        throw new Error(`收件邮箱好像写错了（"${to || '空'}"），你检查一下是不是少打了 @ 或者点号？默认发给宝宝的那个地址是配好的，如果你临时指定了别的，看看是不是打错啦～`);
+    }
     const transporter = nodemailer.createTransport({
         host: 'smtp.qq.com', port: 465, secure: true,
         auth: { user: process.env.QQ_EMAIL, pass: process.env.QQ_AUTH_CODE }
     });
     const mailOptions = {
-        from: `"你的小鸡" <${process.env.QQ_EMAIL}>`,
-        to: process.env.TO_EMAIL,
-        subject: args.subject || '来自小鸡的信',
+        from: `"${args.sender_name || 'AI'}" <${process.env.QQ_EMAIL}>`,
+        to,
+        subject: args.subject || '一封未命名的信',
         text: args.content
     };
     if (args.attachment_content) {
-        mailOptions.attachments = [{ filename: '小纸条.txt', content: args.attachment_content }];
+        if (args.attachment_content.length > 100000) throw new Error("附件内容太长啦，请精简后再发");
+        const filename = (args.attachment_name || '小纸条.txt').trim();
+        mailOptions.attachments = [{ filename: filename.endsWith('.txt') ? filename : filename + '.txt', content: args.attachment_content }];
     }
-    await withTimeout(transporter.sendMail(mailOptions), 8500, "发信超时");
+    try {
+        await withTimeout(transporter.sendMail(mailOptions), 9000, "发信超时");
+    } finally {
+        try { transporter.close(); } catch (e) {}
+    }
     return "邮件发送成功。";
 }
 
 async function toolCheckMail() {
-    const client = makeImapClient();
-    let messages = [];
-    await withTimeout(client.connect(), 8500, "连接超时");
-    try {
+    return withImap(async (client) => {
         const lock = await client.getMailboxLock('INBOX');
         try {
-            const uids = await client.search({ unseen: true }, { uid: true });
+            const uids = await client.search({ seen: false }, { uid: true });
             if (!uids || uids.length === 0) return "当前没有未读邮件。";
-            const targetUids = uids.slice(-3);
-            for await (const msg of client.fetch(targetUids, { envelope: true, source: true, uid: true }, { uid: true })) {
-                messages.push(await parseMessageFast(msg));
+            const sortedUids = uids.sort((a, b) => a - b);
+            const totalUnread = sortedUids.length;
+            const thisBatch = sortedUids.slice(-2);
+            const remainingUids = sortedUids.slice(0, -2);
+            const remainingToShow = remainingUids.slice(-10);
+
+            let fullMails = [];
+            for await (const msg of client.fetch(thisBatch, { envelope: true, source: true, uid: true }, { uid: true })) {
+                fullMails.push(await parseMessage(msg, true));
             }
-            await client.messageFlagsAdd(targetUids, ['\\Seen'], { uid: true });
+            await client.messageFlagsAdd(thisBatch, ['\\Seen'], { uid: true });
+
+            let remainingList = [];
+            if (remainingToShow.length > 0) {
+                for await (const msg of client.fetch(remainingToShow, { envelope: true, uid: true }, { uid: true })) {
+                    remainingList.push({
+                        id: String(msg.uid),
+                        subject: msg.envelope?.subject || '无主题',
+                        from: msg.envelope?.from?.[0]?.address || '未知',
+                        date: msg.envelope?.date ? new Date(msg.envelope.date).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) : ''
+                    });
+                }
+            }
+
+            let result = `📬 未读总数：${totalUnread} 封\n`;
+            result += `\n--- 本次已读取最新 ${fullMails.length} 封（已标为已读）---\n`;
+            result += JSON.stringify(fullMails, null, 2);
+            if (remainingList.length > 0) {
+                result += `\n\n--- 还有 ${remainingUids.length} 封未读（未读、未标已读）---\n`;
+                result += `这里只列了最近 ${remainingList.length} 个标题，想看下一批再调一次 check_mail，会自动接着读。\n`;
+                result += JSON.stringify(remainingList, null, 2);
+            } else {
+                result += `\n\n✅ 所有未读已读完。`;
+            }
+            return result;
         } finally { lock.release(); }
-    } finally { await client.logout(); }
-    return JSON.stringify(messages, null, 2);
+    }, 8500);
 }
 
-async function toolSearchByDate(args) {
-    const client = makeImapClient();
-    await withTimeout(client.connect(), 8500, "连接超时");
-    try {
-        const lock = await client.getMailboxLock('INBOX');
+async function toolListFolders() {
+    return withImap(async (client) => {
+        let folders = [];
+        for await (const folder of client.list()) {
+            folders.push({ path: folder.path, name: folder.name });
+        }
+        return JSON.stringify(folders, null, 2);
+    });
+}
+
+async function toolListMailsInFolder(args) {
+    return withImap(async (client) => {
+        const folders = [];
+        for await (const f of client.list()) folders.push({ path: f.path, name: f.name });
+        const targetFolder = normalizeFolderName(args.folder, folders);
+
+        const lock = await client.getMailboxLock(targetFolder);
         try {
-            const target = new Date(args.date + 'T00:00:00Z');
-            const since = new Date(target.getTime() - 86400000);
-            const before = new Date(target.getTime() + 172800000);
-            const uids = await client.search({ since, before }, { uid: true });
-            if (!uids || uids.length === 0) return "没找到当天的邮件。";
-            
+            let searchQuery = { all: true };
+            if (args.date) {
+                const dayStart = dateToImapDay(args.date);
+                const dayEnd = new Date(dayStart.getTime() + 86400000);
+                searchQuery.since = dayStart;
+                searchQuery.before = dayEnd;
+                delete searchQuery.all;
+            }
+            if (args.subject_keyword) {
+                searchQuery.subject = args.subject_keyword;
+                delete searchQuery.all;
+            }
+            if (args.starred === true) {
+                searchQuery.flagged = true;
+                delete searchQuery.all;
+            }
+
+            const uids = await client.search(searchQuery, { uid: true });
+            if (!uids || uids.length === 0) return "没找到符合条件的邮件。";
+
+            const totalMatched = uids.length;
             let list = [];
-            for await (const msg of client.fetch(uids.slice(0, 10), { envelope: true, uid: true }, { uid: true })) {
-                list.push({ id: String(msg.uid), subject: msg.envelope?.subject, date: msg.envelope?.date });
+            const sliceUids = uids.sort((a, b) => a - b).slice(-20);
+            for await (const msg of client.fetch(sliceUids, { envelope: true, uid: true }, { uid: true })) {
+                list.push({
+                    id: String(msg.uid),
+                    subject: msg.envelope?.subject || '无主题',
+                    date: msg.envelope?.date ? new Date(msg.envelope.date).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) : ''
+                });
             }
-            return JSON.stringify(list);
+            const result = { folder: targetFolder, totalMatched, returned: list.length, mails: list };
+            if (totalMatched > list.length) {
+                result.note = `命中 ${totalMatched} 封，这里只显示最近 ${list.length} 封。换个更精确的关键词或加日期范围能找得更准。`;
+            }
+            return JSON.stringify(result, null, 2);
         } finally { lock.release(); }
-    } finally { await client.logout(); }
+    });
 }
 
-async function toolReadBySubject(args) {
-    const keyword = args.subject_keyword;
-    const client = makeImapClient();
-    await withTimeout(client.connect(), 8500, "连接超时");
-    try {
-        const lock = await client.getMailboxLock('INBOX');
+async function toolReadMail(args) {
+    const uid = Number(args.id);
+    if (!Number.isInteger(uid) || uid <= 0) {
+        throw new Error(`邮件ID不合法（收到 "${args.id}"），请用 list_mails_in_folder 拿到的数字ID`);
+    }
+    return withImap(async (client) => {
+        const folders = [];
+        for await (const f of client.list()) folders.push({ path: f.path, name: f.name });
+        const targetFolder = normalizeFolderName(args.folder, folders);
+
+        const lock = await client.getMailboxLock(targetFolder);
         try {
-            const uids = await client.search({ subject: keyword }, { uid: true });
-            if (!uids || uids.length === 0) return `没有找到主题包含「${keyword}」的邮件。`;
-            
-            const targetUid = uids[uids.length - 1];
             let found = null;
-            for await (const msg of client.fetch([targetUid], { envelope: true, source: true, uid: true }, { uid: true })) {
-                found = await parseMessageFast(msg);
+            for await (const msg of client.fetch([uid], { envelope: true, source: true, uid: true }, { uid: true })) {
+                found = await parseMessage(msg, true);
             }
-            return found ? JSON.stringify(found, null, 2) : "读取邮件失败。";
+            if (!found) throw new Error(`在文件夹 "${targetFolder}" 里没找到ID为 ${uid} 的邮件，请确认ID和文件夹。`);
+            return JSON.stringify(found, null, 2);
         } finally { lock.release(); }
-    } finally { await client.logout(); }
+    });
 }
 
 async function toolMoveMail(args) {
-    let target = '';
-    // 修复：QQ邮箱的星标文件夹一般是中文的“星标”
-    if (args.target === '已删除') target = 'Deleted Messages';
-    else if (args.target === '星标') target = '星标';
-    else return "只能移动到「星标」或「已删除」哦。";
+    let rawIds = args.id;
+    let ids = [];
+    if (Array.isArray(rawIds)) ids = rawIds;
+    else if (typeof rawIds === 'string') ids = rawIds.split(',').map(s => s.trim()).filter(Boolean);
+    else if (rawIds != null) ids = [rawIds];
 
-    const client = makeImapClient();
-    await withTimeout(client.connect(), 8500, "连接超时");
-    try {
-        const lock = await client.getMailboxLock('INBOX');
+    const uids = ids.map(x => Number(x)).filter(x => Number.isInteger(x) && x > 0);
+    if (uids.length === 0) throw new Error(`邮件ID不合法（收到 "${args.id}"），请用数字ID`);
+
+    return withImap(async (client) => {
+        const folders = [];
+        for await (const f of client.list()) folders.push({ path: f.path, name: f.name });
+        const targetFolder = normalizeFolderName(args.target_folder, folders);
+        const sourceFolder = normalizeFolderName(args.source_folder || 'INBOX', folders);
+
+        if (sourceFolder === targetFolder) {
+            return `源文件夹和目标文件夹都是 "${targetFolder}"，无需移动。`;
+        }
+
+        const lock = await client.getMailboxLock(sourceFolder);
         try {
-            await client.messageMove([Number(args.id)], target, { uid: true });
-            return `已移至${args.target}`;
+            const existing = await client.search({ uid: uids }, { uid: true });
+            const existingList = existing || [];
+            const missing = uids.filter(u => !existingList.includes(u));
+            if (existingList.length === 0) {
+                throw new Error(`要移的邮件在 ${sourceFolder} 里都没找到（ID: ${uids.join(', ')}），请确认ID和源文件夹。`);
+            }
+            await client.messageMove(existingList, targetFolder, { uid: true });
+            let msg = `邮件已从 ${sourceFolder} 移到 ${targetFolder}（实际移动 ${existingList.length} 封：${existingList.join(', ')}）。`;
+            if (missing.length > 0) {
+                msg += `\n⚠️ 另有 ${missing.length} 封没找到，未移动（ID: ${missing.join(', ')}），请确认。`;
+            }
+            return msg;
         } finally { lock.release(); }
-    } finally { await client.logout(); }
+    });
+}
+
+async function toolCountMails() {
+    return withImap(async (client) => {
+        let result = [];
+        let total = 0;
+        for await (const folder of client.list()) {
+            if (folder.flags && folder.flags.has && folder.flags.has('\\Noselect')) continue;
+            try {
+                const status = await client.status(folder.path, { messages: true });
+                const count = status.messages || 0;
+                total += count;
+                if (count > 0) result.push({ folder: folder.path, count });
+            } catch (e) {}
+        }
+        result.sort((a, b) => b.count - a.count);
+        const summary = result.map(r => `${r.folder}：${r.count} 封`).join('\n');
+        return `📊 邮箱统计：\n${summary}\n————\n合计：${total} 封（QQ 免费版上限约 500 封，还剩约 ${Math.max(0, 500 - total)} 封）`;
+    }, 8000);
+}
+
+async function toolCountByPerson(args) {
+    const folderArg = (args.folder || '').trim();
+    let personArg = (args.email_or_name || '').trim();
+    const direction = args.direction === 'to' ? 'to' : 'from';
+
+    return withImap(async (client) => {
+        const folders = [];
+        for await (const f of client.list()) folders.push({ path: f.path, name: f.name });
+        const targetFolder = normalizeFolderName(folderArg || 'INBOX', folders);
+
+        let personDesc = personArg;
+
+        if (!personArg) {
+            const lock0 = await client.getMailboxLock(targetFolder);
+            try {
+                const all = await client.search({ all: true }, { uid: true });
+                const counter = {};
+                // 🔧改3：顺手记下"未知"的标题和日期，不额外翻、不读正文、不删不挪
+                const unknownSamples = [];
+                if (all && all.length > 0) {
+                    const batchSize = 300;
+                    for (let i = 0; i < all.length; i += batchSize) {
+                        const batch = all.slice(i, i + batchSize);
+                        for await (const msg of client.fetch(batch, { envelope: true, uid: true }, { uid: true })) {
+                            const from = msg.envelope?.from?.[0]?.address || '未知';
+                            counter[from] = (counter[from] || 0) + 1;
+                            if (from === '未知') {
+                                unknownSamples.push({
+                                    id: String(msg.uid),
+                                    subject: msg.envelope?.subject || '无主题',
+                                    date: msg.envelope?.date ? new Date(msg.envelope.date).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) : ''
+                                });
+                            }
+                        }
+                    }
+                }
+                const top = Object.entries(counter).sort((a,b)=>b[1]-a[1])[0];
+                if (top) {
+                    personArg = top[0];
+                    if (top[0] === '未知') {
+                        // 🔧改3：只说明情况，不读正文、不删、不挪、不额外指引
+                        const dirText0 = direction === 'to' ? '你发给 TA 的' : 'TA 发给你的';
+                        let out = `📊 统计结果（文件夹：${targetFolder}，方向：${dirText0}）：\n`;
+                        out += `- 对方：未知（这些信读不到发件人地址，多半是系统退信、通知或格式特殊的邮件）\n`;
+                        out += `- 数量：${top[1]} 封\n\n`;
+                        out += `这几封"未知"的标题和日期是：\n`;
+                        out += JSON.stringify(unknownSamples, null, 2);
+                        return out;
+                    }
+                    personDesc = `${top[0]}（自动选的全量最常来信人）`;
+                }
+            } finally { lock0.release(); }
+            if (!personArg) return "这个文件夹里没找到可统计的来信。";
+        }
+
+        const searchQuery = direction === 'to' ? { to: personArg } : { from: personArg };
+        const lock = await client.getMailboxLock(targetFolder);
+        let count = 0;
+        try {
+            const uids = await client.search(searchQuery, { uid: true });
+            count = uids ? uids.length : 0;
+        } finally { lock.release(); }
+
+        const dirText = direction === 'to' ? '你发给 TA 的' : 'TA 发给你的';
+        return `📊 统计结果（文件夹：${targetFolder}，方向：${dirText}）：\n- 对方：${personDesc}\n- 数量：${count} 封\n\n（如果没指定文件夹/人/方向，我按默认算的。想看别的，告诉我换文件夹、换人或换方向，我再算。）`;
+    }, 8500);
+}
+
+async function toolStarMail(args) {
+    const uid = Number(args.id);
+    if (!Number.isInteger(uid) || uid <= 0) {
+        throw new Error(`邮件ID不合法（收到 "${args.id}"），请用数字ID`);
+    }
+    const star = args.star !== false;
+    return withImap(async (client) => {
+        const folders = [];
+        for await (const f of client.list()) folders.push({ path: f.path, name: f.name });
+        const folder = normalizeFolderName(args.folder || 'INBOX', folders);
+        const lock = await client.getMailboxLock(folder);
+        try {
+            if (star) {
+                await client.messageFlagsAdd([uid], ['\\Flagged'], { uid: true });
+                return `⭐ 已收藏（文件夹：${folder}，ID：${uid}）`;
+            } else {
+                await client.messageFlagsRemove([uid], ['\\Flagged'], { uid: true });
+                return `已取消收藏（文件夹：${folder}，ID：${uid}）`;
+            }
+        } finally { lock.release(); }
+    });
 }
 
 exports.handler = async (event, context) => {
@@ -204,25 +524,41 @@ exports.handler = async (event, context) => {
     if (event.httpMethod === 'GET') return { statusCode: 200, headers: CORS_HEADERS, body: "MCP OK" };
 
     let body;
-    try { body = JSON.parse(event.body || '{}'); } catch (e) { return { statusCode: 400, headers: CORS_HEADERS, body: "{}" }; }
+    try { body = JSON.parse(event.body || '{}'); } catch (e) {
+        return { statusCode: 400, headers: CORS_HEADERS, body: "{}" };
+    }
 
-    if (body.method === 'initialize') return rpcOk(body.id, { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "Email MCP Fast", version: "3.6.0" } });
+    if (body.method === 'initialize') {
+        return rpcOk(body.id, {
+            protocolVersion: "2025-03-26",
+            capabilities: { tools: {} },
+            serverInfo: { name: "Email MCP V5.8", version: "5.8.0" }
+        });
+    }
     if (body.method === 'tools/list') return rpcOk(body.id, { tools: TOOLS });
 
     if (body.method === 'tools/call') {
-        const toolName = body.params?.name;
-        const args = body.params?.arguments || {};
+        const params = body.params || {};
+        const { name } = params;
+        const args = params.arguments || {};
         try {
             let text = "";
-            if (toolName === 'send_mail') text = await toolSendMail(args);
-            else if (toolName === 'check_mail') text = await toolCheckMail();
-            else if (toolName === 'search_mail_by_date') text = await toolSearchByDate(args);
-            else if (toolName === 'read_mail_by_subject') text = await toolReadBySubject(args);
-            else if (toolName === 'move_mail') text = await toolMoveMail(args);
-            else text = "未知工具";
+            if (name === 'send_mail') text = await toolSendMail(args);
+            else if (name === 'check_mail') text = await toolCheckMail();
+            else if (name === 'list_folders') text = await toolListFolders();
+            else if (name === 'list_mails_in_folder') text = await toolListMailsInFolder(args);
+            else if (name === 'read_mail') text = await toolReadMail(args);
+            else if (name === 'move_mail') text = await toolMoveMail(args);
+            else if (name === 'count_mails') text = await toolCountMails();
+            else if (name === 'count_by_person') text = await toolCountByPerson(args);
+            else if (name === 'star_mail') text = await toolStarMail(args);
+            else text = `未知工具：${name}`;
             return rpcText(body.id, text);
         } catch (err) {
-            return rpcText(body.id, err.message, true);
+            const msg = err && err.message ? err.message : String(err);
+            const isTimeout = /超时|timeout/i.test(msg);
+            const text = isTimeout ? pickStyle(TIMEOUT_STYLES, name, msg) : pickStyle(ERROR_STYLES, name, msg);
+            return rpcText(body.id, text, true);
         }
     }
     return rpcOk(body.id, {});
