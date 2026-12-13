@@ -1,4 +1,4 @@
-// api/mcp.js - v6.2 终版（收尾不主动断连，结构终结 NoConnection）
+// api/mcp.js - v6.3 最终版（绕开 imapflow 的 list() 抽风问题 + 兜底）
 const nodemailer = require('nodemailer');
 const { ImapFlow } = require('imapflow');
 const { simpleParser } = require('mailparser');
@@ -45,7 +45,6 @@ function withTimeout(promise, ms = 12000, errorMsg = "操作超时") {
     return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
 }
 
-// 给 imapflow 自己设握手/socket 超时，不从外面掐连接
 function makeImapClient() {
     return new ImapFlow({
         host: 'imap.qq.com', port: 993, secure: true,
@@ -62,7 +61,6 @@ async function withImap(fn, ms = 6000) {
     let fnPromise;
     try {
         await client.connect();
-
         let opTimer;
         const opTimeout = new Promise((_, reject) => {
             opTimer = setTimeout(() => reject(new Error("邮箱操作超时")), ms);
@@ -76,19 +74,49 @@ async function withImap(fn, ms = 6000) {
             if (fnPromise && typeof fnPromise.catch === 'function') fnPromise.catch(() => {});
         }
     } finally {
-        // 不主动断连接：交给运行时回收，避免撞在途命令
         try { client.on('error', () => {}); } catch (_) {}
     }
 }
 
-// 文件夹缓存（5分钟），带 flags，count_mails 可跳过 \Noselect
+// ✅ v6.3：修复 imapflow 的 client.list() 在部分环境下不是 async iterable 的问题，并提供极强兜底
 let _folderCache = null;
 let _folderCacheTime = 0;
 async function getFolders(client) {
     const now = Date.now();
     if (_folderCache && now - _folderCacheTime < 5 * 60 * 1000) return _folderCache;
+    
     const folders = [];
-    for await (const f of client.list()) folders.push({ path: f.path, name: f.name, flags: f.flags });
+    try {
+        // 优先尝试标准写法
+        for await (const f of client.list()) {
+            folders.push({ path: f.path, name: f.name, flags: f.flags });
+        }
+    } catch (err) {
+        // 如果标准写法报错（比如 list 找不到），改用底层 LIST 命令
+        try {
+            const listResult = await client.exec('LIST', '""', '*');
+            for (const line of listResult) {
+                const match = line.match(/^\* LIST \([^\)]*\) "[^"]*" "([^"]*)"$/i);
+                if (match) {
+                    folders.push({ path: match[1], name: match[1], flags: new Set() });
+                } else {
+                    const parts = line.split('"');
+                    if (parts.length >= 3) {
+                        folders.push({ path: parts[parts.length - 2], name: parts[parts.length - 2], flags: new Set() });
+                    }
+                }
+            }
+        } catch (e2) {
+            // 啥都没拿到就抛出这个真实原因，方便排查
+            throw new Error(`获取文件夹列表失败：${err.message}`);
+        }
+    }
+
+    if (folders.length === 0) {
+        // 如果实在啥都拿不到，至少把收件箱塞进去，保证程序不崩
+        folders.push({ path: 'INBOX', name: '收件箱', flags: new Set() });
+    }
+
     _folderCache = folders;
     _folderCacheTime = now;
     return folders;
@@ -437,7 +465,6 @@ async function toolCountMails() {
     }, 6000);
 }
 
-// 全量统计（扫最近500封=全量），带安全上限防超时
 async function toolCountByPerson(args) {
     const folderArg = (args.folder || '').trim();
     let personArg = (args.email_or_name || '').trim();
@@ -540,7 +567,7 @@ exports.handler = async (event, context) => {
         return rpcOk(body.id, {
             protocolVersion: "2025-03-26",
             capabilities: { tools: {} },
-            serverInfo: { name: "Email MCP V6.2", version: "6.2.0" }
+            serverInfo: { name: "Email MCP V6.3", version: "6.3.0" }
         });
     }
     if (body.method === 'tools/list') return rpcOk(body.id, { tools: TOOLS });
